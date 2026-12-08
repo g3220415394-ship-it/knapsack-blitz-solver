@@ -5,42 +5,90 @@ Python 3.13, standard library only. Picks the cheapest exact method per
 case: all-fit sum, DP over capacity, DP over value, or meet-in-the-middle,
 with a Pareto-frontier fallback. Every case in the bounty meets at least
 one of the four bounds the rules guarantee.
+
+Speed notes (least CPU wins):
+- Both DPs track `hi`, the largest axis index reachable with the items
+  processed so far, and only update indices up to hi + the current item.
+  Early items therefore cost far less than a full sweep. With exact
+  semantics (dp[c] = best value at weight exactly c) that bound is sound;
+  the answer is max(dp).
+- For wide axes the DP update is a slice comprehension over zip(), which
+  runs the inner loop at C speed; items are sorted ascending along the
+  axis first so `hi` grows gradually and the updated ranges stay short.
+  For narrow axes (<= 512) a plain descending loop is faster than
+  allocating slices, so the code switches per case.
+- Item-dominance pruning was considered and rejected: in 0/1 knapsack a
+  dominating item and the item it dominates can both belong to an optimal
+  solution, so dropping dominated items is not exact.
 """
 
 import os
 from bisect import bisect_right
 
 INF = float("inf")
+SLICE_MIN = 512  # axes wider than this use slice-comprehension updates
 
 
 def dp_capacity(items, W):
-    """0/1 DP over capacity. Cost ~ n * W cell updates."""
+    """0/1 DP over capacity, exact-weight semantics. Cost ~ n * W cells,
+    less while the reachable prefix `hi` is still below W."""
     dp = [0] * (W + 1)
-    for w, v in items:
-        # descending: each item used at most once
-        for c in range(W, w - 1, -1):
-            nv = dp[c - w] + v
-            if nv > dp[c]:
-                dp[c] = nv
-    return dp[W]
+    hi = 0
+    if W <= SLICE_MIN:
+        for w, v in items:
+            nhi = hi + w
+            if nhi > W:
+                nhi = W
+            # descending: each item used at most once
+            for c in range(nhi, w - 1, -1):
+                nv = dp[c - w] + v
+                if nv > dp[c]:
+                    dp[c] = nv
+            hi = nhi
+    else:
+        # ascending weight: `hi` grows gradually, ranges stay short
+        for w, v in sorted(items):
+            nhi = hi + w
+            if nhi > W:
+                nhi = W
+            dp[w:nhi + 1] = [a if a >= b + v else b + v
+                             for a, b in zip(dp[w:nhi + 1],
+                                             dp[:nhi + 1 - w])]
+            hi = nhi
+    return max(dp)
 
 
 def dp_value_capped(items, total_v, W):
-    """DP over value, returning the largest value whose min weight <= W."""
+    """DP over value: dp[x] = min weight achieving value exactly x.
+    Returns the largest value whose min weight <= W."""
     big = 10 ** 30
     dp = [big] * (total_v + 1)
     dp[0] = 0
-    for w, v in items:
-        for x in range(total_v, v - 1, -1):
-            nw = dp[x - v] + w
-            if nw < dp[x]:
-                dp[x] = nw
-    best = 0
+    hi = 0
+    if total_v <= SLICE_MIN:
+        for w, v in items:
+            nhi = hi + v
+            if nhi > total_v:
+                nhi = total_v
+            for x in range(nhi, v - 1, -1):
+                nw = dp[x - v] + w
+                if nw < dp[x]:
+                    dp[x] = nw
+            hi = nhi
+    else:
+        # ascending value: `hi` grows gradually, ranges stay short
+        for w, v in sorted(items, key=lambda t: t[1]):
+            nhi = hi + v
+            if nhi > total_v:
+                nhi = total_v
+            dp[v:nhi + 1] = [a if a <= b + w else b + w
+                             for a, b in zip(dp[v:nhi + 1],
+                                             dp[:nhi + 1 - v])]
+            hi = nhi
     for x in range(total_v, -1, -1):
         if dp[x] <= W:
-            best = x
-            break
-    return best
+            return x
+    return 0
 
 
 def _pareto_half(items, W):
